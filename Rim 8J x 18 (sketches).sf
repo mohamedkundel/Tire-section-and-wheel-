@@ -1,0 +1,219 @@
+FeatureScript 3095;
+import(path : "onshape/std/common.fs", version : "3095.0");
+import(path : "onshape/std/geometry.fs", version : "3095.0");
+import(path : "onshape/std/sketch.fs", version : "3095.0");
+
+/*
+ * STEP 2: rim (jant) 8J x 18, 5 x 114.3, ET40, bore 66.1. Sketches ONLY (no revolve, no cut).
+ *   Sketch 1 "Rim section" (Right plane): full rim profile = flanges, bead seats, drop center,
+ *            hub plate and center bore. Revolve it around the construction line "axis".
+ *   Sketch 2 "Rim face" (plane normal to the wheel axis, on the outboard face of the hub plate):
+ *            spoke windows + bolt holes. Extrude-cut them through the plate after the revolve.
+ * Section sketch: x = axial (global Y), y = radius (global Z). Units inside: mm.
+ * Dimensions are sketch dimension constraints (switch "Show dimensions" off if you do not want them).
+ */
+
+// ---------------------------------------------------------------- helpers
+
+function mm2(x is number, y is number)
+{
+    return vector(x * millimeter, y * millimeter);
+}
+
+function drawSeg(sketch is Sketch, name is string, a is array, b is array)
+{
+    skLineSegment(sketch, name, { "start" : mm2(a[0], a[1]), "end" : mm2(b[0], b[1]) });
+}
+
+// closed polygon: line k goes from point k to point k+1, the last one closes back to point 0
+function drawPolygon(sketch is Sketch, key is string, pts is array)
+{
+    const n = size(pts);
+    for (var i = 0; i < n; i += 1)
+    {
+        var j = i + 1;
+        if (i == n - 1)
+        {
+            j = 0;
+        }
+        drawSeg(sketch, key ~ "_" ~ i, pts[i], pts[j]);
+    }
+}
+
+// Dimension helpers: each one is wrapped in try silent so a failed dimension never breaks the sketch.
+function dimDistance(sketch is Sketch, name is string, a is string, b is string, value is number)
+{
+    try silent
+    {
+        skConstraint(sketch, name, {
+                    "constraintType" : ConstraintType.DISTANCE,
+                    "localFirst" : a,
+                    "localSecond" : b,
+                    "length" : value * millimeter
+                });
+    }
+}
+
+function dimRadius(sketch is Sketch, name is string, circleName is string, value is number)
+{
+    try silent
+    {
+        skConstraint(sketch, name, {
+                    "constraintType" : ConstraintType.RADIUS,
+                    "localFirst" : circleName,
+                    "length" : value * millimeter
+                });
+    }
+}
+
+// ---------------------------------------------------------------- feature
+
+annotation { "Feature Type Name" : "Rim 8J x 18 (sketches)" }
+export const rimSection = defineFeature(function(context is Context, id is Id, definition is map)
+    precondition
+    {
+        annotation { "Name" : "Rim diameter" }
+        isLength(definition.rimDiameter, { (inch) : [10, 18, 30] } as LengthBoundSpec);
+
+        annotation { "Name" : "Rim width" }
+        isLength(definition.rimWidth, { (inch) : [5, 8, 12] } as LengthBoundSpec);
+
+        annotation { "Name" : "Wheel offset (ET)" }
+        isLength(definition.hubOffset, { (millimeter) : [0, 40, 60] } as LengthBoundSpec);
+
+        annotation { "Name" : "Hub plate thickness" }
+        isLength(definition.plateT, { (millimeter) : [8, 16, 24] } as LengthBoundSpec);
+
+        annotation { "Name" : "Center bore" }
+        isLength(definition.centerBore, { (millimeter) : [40, 66.1, 80] } as LengthBoundSpec);
+
+        annotation { "Name" : "Bolt circle diameter (PCD)" }
+        isLength(definition.pcd, { (millimeter) : [90, 114.3, 140] } as LengthBoundSpec);
+
+        annotation { "Name" : "Bolt count" }
+        isInteger(definition.boltCount, { (unitless) : [3, 5, 8] } as IntegerBoundSpec);
+
+        annotation { "Name" : "Bolt hole diameter" }
+        isLength(definition.holeDia, { (millimeter) : [12, 14, 18] } as LengthBoundSpec);
+
+        annotation { "Name" : "Spoke count" }
+        isInteger(definition.spokeCount, { (unitless) : [3, 5, 10] } as IntegerBoundSpec);
+
+        annotation { "Name" : "Show dimensions on the sketches", "Default" : true }
+        definition.showDims is boolean;
+    }
+    {
+        // ======================= dimensions (mm) =======================
+        const R      = definition.rimDiameter / (2 * millimeter);   // bead seat radius
+        const fx     = definition.rimWidth / (2 * millimeter);      // flange inner half width
+        const fH     = 17.3;     // flange height (J)
+        const tF     = 6;        // flange thickness
+        const tR     = 4;        // barrel thickness
+        const wellX  = 64;       // drop-center half width (bottom)
+        const wellD  = 22;       // drop-center depth
+        const bh     = fx - 26;  // bead seat starts here (bead seat width 26)
+        const Rb     = R - wellD - tR;   // underside of the drop center
+
+        const ET     = definition.hubOffset / millimeter;
+        const plateT = definition.plateT / millimeter;
+        const hx0    = ET;                 // inboard face of the hub plate
+        const hx1    = ET + plateT;        // outboard face of the hub plate
+        const boreR  = definition.centerBore / (2 * millimeter);
+        const pcdR   = definition.pcd / (2 * millimeter);
+
+        if (hx0 < -(wellX - 2) || hx1 > wellX - 2)
+            throw regenError("Hub plate must fit inside the rim well (reduce offset or plate thickness).", ["hubOffset", "plateT"]);
+
+        // ======================= SKETCH 1: rim section =======================
+        const secPlane = plane(vector(0, 0, 0) * meter, vector(1, 0, 0), vector(0, 1, 0));
+        var sk = newSketchOnPlane(context, id + "rimSection", { "sketchPlane" : secPlane });
+
+        // 20 points, line k = point k -> point k+1 (see the dimension names below)
+        const rimLoop = [
+                [fx, R + fH],               // 0  right flange, inner top
+                [fx + tF, R + fH],          // 1  right flange, outer top
+                [fx + tF, R - tR],          // 2
+                [bh, R - tR],               // 3  barrel underside, right seat
+                [wellX, Rb],                // 4  drop center underside, right
+                [hx1, Rb],                  // 5  hub plate, outboard face
+                [hx1, boreR],               // 6
+                [hx0, boreR],               // 7  center bore
+                [hx0, Rb],                  // 8  hub plate, inboard face
+                [-wellX, Rb],               // 9
+                [-bh, R - tR],              // 10
+                [-(fx + tF), R - tR],       // 11
+                [-(fx + tF), R + fH],       // 12 left flange, outer top
+                [-fx, R + fH],              // 13 left flange, inner top
+                [-fx, R],                   // 14
+                [-bh, R],                   // 15 left bead seat
+                [-wellX, R - wellD],        // 16 drop center floor, left
+                [wellX, R - wellD],         // 17 drop center floor, right
+                [bh, R],                    // 18
+                [fx, R]                     // 19 right bead seat end
+            ];
+        drawPolygon(sk, "rim", rimLoop);
+
+        // wheel axis and rim center line (construction lines)
+        skLineSegment(sk, "axis", { "start" : mm2(-150, 0), "end" : mm2(150, 0), "construction" : true });
+        skLineSegment(sk, "centerLine", { "start" : mm2(0, 0), "end" : mm2(0, R + fH + 20), "construction" : true });
+
+        if (definition.showDims)
+        {
+            dimDistance(sk, "dRimWidth", "rim_0.start", "rim_13.start", 2 * fx);
+            dimDistance(sk, "dFlangeHeight", "rim_19.start", "rim_19.end", fH);
+            dimDistance(sk, "dFlangeThick", "rim_0.start", "rim_0.end", tF);
+            dimDistance(sk, "dBarrelThick", "rim_3.start", "rim_18.start", tR);
+            dimDistance(sk, "dBeadSeatWidth", "rim_18.start", "rim_18.end", fx - bh);
+            dimDistance(sk, "dBeadSeatRadius", "rim_19.start", "axis", R);
+            dimDistance(sk, "dWellWidth", "rim_16.start", "rim_16.end", 2 * wellX);
+            dimDistance(sk, "dWellFloorRadius", "rim_17.start", "axis", R - wellD);
+            dimDistance(sk, "dWellUnderRadius", "rim_4.start", "axis", Rb);
+            dimDistance(sk, "dPlateThick", "rim_6.start", "rim_6.end", plateT);
+            dimDistance(sk, "dBoreRadius", "rim_7.start", "axis", boreR);
+            if (ET > 0.01)
+            {
+                dimDistance(sk, "dOffsetET", "rim_7.start", "centerLine", ET);
+            }
+        }
+
+        skSolve(sk);
+
+        // ======================= SKETCH 2: rim face (spoke windows + bolt holes) =======================
+        const nSp  = definition.spokeCount;
+        const rIn  = pcdR + 28;
+        const rOut = Rb - 12;
+        const phiIn  = PI / nSp - (44 / 2) / rIn;
+        const phiOut = PI / nSp - (26 / 2) / rOut;
+        if (phiIn <= 0.02 || phiOut <= 0.02)
+            throw regenError("Too many spokes for this wheel size.", ["spokeCount"]);
+
+        const facePlane = plane(vector(0, hx1, 0) * millimeter, vector(0, 1, 0), vector(1, 0, 0));
+        var fk = newSketchOnPlane(context, id + "rimFace", { "sketchPlane" : facePlane });
+
+        // spoke windows (trapezoids between the spokes)
+        for (var k = 0; k < nSp; k += 1)
+        {
+            const c = (2 * k + 1) * PI / nSp;
+            const w1 = [rIn * cos((c - phiIn) * radian), rIn * sin((c - phiIn) * radian)];
+            const w2 = [rOut * cos((c - phiOut) * radian), rOut * sin((c - phiOut) * radian)];
+            const w3 = [rOut * cos((c + phiOut) * radian), rOut * sin((c + phiOut) * radian)];
+            const w4 = [rIn * cos((c + phiIn) * radian), rIn * sin((c + phiIn) * radian)];
+            drawPolygon(fk, "win" ~ k, [w1, w2, w3, w4]);
+        }
+
+        // bolt holes on the PCD
+        const nB = definition.boltCount;
+        const holeR = definition.holeDia / (2 * millimeter);
+        for (var k = 0; k < nB; k += 1)
+        {
+            const a = 2 * PI * k / nB;
+            skCircle(fk, "hole" ~ k, { "center" : mm2(pcdR * cos(a * radian), pcdR * sin(a * radian)), "radius" : holeR * millimeter });
+        }
+
+        if (definition.showDims)
+        {
+            dimRadius(fk, "dHoleRadius", "hole0", holeR);
+        }
+
+        skSolve(fk);
+    });
